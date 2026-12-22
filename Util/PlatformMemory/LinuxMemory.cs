@@ -9,6 +9,7 @@ using System.Text;
 using System.Threading.Tasks;
 using Serilog;
 using Serilog.Core;
+using Archipelago.Core.Util.PlatformMemory.ElfSymbols;
 using static Archipelago.Core.Util.Enums;
 
 namespace Archipelago.Core.Util.PlatformMemory
@@ -147,6 +148,10 @@ namespace Archipelago.Core.Util.PlatformMemory
 
         [DllImport("libc.so.6", EntryPoint = "dlclose", SetLastError = true)]
         private static extern int dlclose(nint handle);
+
+        // Used instead of File.ResolveLinkTarget so unreadable /proc entries return an error instead of throwing.
+        [DllImport("libc.so.6", EntryPoint = "readlink", SetLastError = false)]
+        private static extern nint readlink(string path, byte[] buf, nint bufsiz);
         
         #endregion
 
@@ -807,27 +812,99 @@ namespace Archipelago.Core.Util.PlatformMemory
 
         public int GetPID(string procName)
         {
-            // On Linux, process names are capped at 15 chars + null terminator
-            procName = procName[..Math.Min(15, procName.Length)];
-            Process[] processes = Process.GetProcessesByName(procName);
-            if (processes.Length < 1)
-            {
-                Log.Logger.Debug($"Process '{procName}' not found");
-                return 0;
-            }
-            return processes[0].Id;
+            List<int> pids = GetPIDs(procName);
+            return pids.Count > 0 ? pids[0] : 0;
         }
 
         public List<int> GetPIDs(string procName)
         {
-            procName = procName[..Math.Min(15, procName.Length)];
-            Process[] processes = Process.GetProcessesByName(procName);
-            if (processes.Length < 1)
-            {
+            // On Linux, process names are capped at 15 chars + null terminator
+            string shortName = procName[..Math.Min(15, procName.Length)];
+            List<int> result = FilterCandidates(Process.GetProcessesByName(shortName).Select(x => x.Id));
+
+            // A process started through a symlink (e.g. an AppImage's AppRun) is named after the symlink, so if
+            // nothing usable matched by name, fall back to matching on the file name of the executable itself.
+            if (result.Count < 1)
+                result = FilterCandidates(FindPidsByExeName(name => name == procName));
+
+            if (result.Count < 1)
                 Log.Logger.Debug($"Process '{procName}' not found");
-                return [];
+            return result;
+        }
+
+        /// <summary>
+        /// Finds processes whose executable file name (the target of /proc/pid/exe) matches <paramref name="match"/>.
+        /// Processes we are not allowed to inspect are skipped.
+        /// </summary>
+        internal static List<int> FindPidsByExeName(Func<string, bool> match)
+        {
+            var result = new List<int>();
+            foreach (var dir in Directory.EnumerateDirectories("/proc"))
+            {
+                if (!int.TryParse(Path.GetFileName(dir), out int pid)) continue;
+
+                // Null when the process exited or belongs to another user.
+                string? target = ReadExeLink(pid);
+                if (target != null && match(Path.GetFileName(target)))
+                    result.Add(pid);
             }
-            return processes.Select(x => x.Id).ToList();
+            return result;
+        }
+
+        /// <summary>
+        /// Returns the executable path of a process, or null if it can't be read (exited, or owned by another user).
+        /// </summary>
+        private static string? ReadExeLink(int pid)
+        {
+            byte[] buffer = new byte[4096];
+            long length = readlink($"/proc/{pid}/exe", buffer, buffer.Length);
+            if (length <= 0) return null;
+
+            string target = Encoding.UTF8.GetString(buffer, 0, (int)length);
+            if (target.EndsWith(" (deleted)")) target = target[..^" (deleted)".Length];
+            return target;
+        }
+
+        /// <summary>
+        /// Removes processes that can never be the memory target (AppImage runtimes) and returns the rest in PID order.
+        /// </summary>
+        internal static List<int> FilterCandidates(IEnumerable<int> pids)
+        {
+            return pids.Distinct().Where(pid => !IsAppImageRuntime(pid)).OrderBy(pid => pid).ToList();
+        }
+
+        /// <summary>
+        /// Running an AppImage leaves two processes: the AppImage runtime, which only serves the squashfs mount and
+        /// is named after the AppImage file, and the real application launched from inside the mount (named after
+        /// the symlink it was started through, usually AppRun). The runtime is the AppImage file itself, which
+        /// carries the AppImage magic ("AI" + type byte) at offset 8 of its ELF header.
+        /// </summary>
+        internal static bool IsAppImageRuntime(int pid)
+        {
+            try
+            {
+                string? exePath = ReadExeLink(pid);
+                if (exePath == null || !File.Exists(exePath))
+                    return false;
+
+                byte[] header = new byte[11];
+                using FileStream fs = new FileStream(exePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                if (fs.Read(header, 0, header.Length) != header.Length)
+                    return false;
+
+                bool isElf = header[0] == 0x7F && header[1] == 'E' && header[2] == 'L' && header[3] == 'F';
+                bool isAppImage = header[8] == 'A' && header[9] == 'I' && (header[10] == 1 || header[10] == 2);
+                if (isElf && isAppImage)
+                {
+                    Log.Logger.Debug($"Ignoring process {pid}: it is an AppImage runtime ({exePath}), not the application");
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Logger.Debug($"Could not inspect executable of process {pid}: {ex.Message}");
+            }
+            return false;
         }
         #endregion
 
@@ -1099,137 +1176,30 @@ namespace Archipelago.Core.Util.PlatformMemory
                 dlclose(handle);
             }
         }
-
-        private string GetNullTerminatedString(byte[] buffer, int offset)
-        {
-            int length = 0;
-            while (offset + length < buffer.Length && buffer[offset + length] != 0)
-                length++;
-            return Encoding.UTF8.GetString(buffer, offset, length);
-        }
         #endregion
 
         #region Export Info
+        /// <summary>
+        /// Strategies for finding a symbol, tried in order until one finds it.
+        /// </summary>
+        private IElfSymbolResolver[]? _exportResolvers;
+        private IElfSymbolResolver[] ExportResolvers => _exportResolvers ??=
+        [
+            new MemoryElfExportResolver(this),
+            new FileElfSymbolResolver(),
+        ];
+
         public nint GetExportAddress(int pid, nint moduleBase, string exportName)
         {
-            nint processHandle = OpenProcess(0x0010 | 0x0008, false, pid);
-            if (processHandle == nint.Zero)
+            foreach (var resolver in ExportResolvers)
             {
-                Log.Logger.Error($"Failed to open process {pid}");
-                return nint.Zero;
+                nint address = resolver.Resolve(pid, moduleBase, exportName);
+                if (address != nint.Zero)
+                    return address;
+
+                Log.Logger.Debug($"{resolver.Name} did not find '{exportName}', trying next strategy");
             }
-
-            try
-            {
-                return FindELFExport(processHandle, moduleBase, exportName);
-            }
-            finally
-            {
-                CloseHandle(processHandle);
-            }
-        }
-
-        private nint FindELFExport(nint processHandle, nint moduleBase, string exportName)
-        {
-            try
-            {
-                // Read ELF64 header (64 bytes)
-                byte[] elfHeader = new byte[64];
-                if (!ReadProcessMemory(processHandle, (ulong)moduleBase, elfHeader, elfHeader.Length, out _))
-                {
-                    Log.Logger.Warning("Failed to read ELF header");
-                    return nint.Zero;
-                }
-
-                if (elfHeader[0] != 0x7F || elfHeader[1] != 'E' || elfHeader[2] != 'L' || elfHeader[3] != 'F')
-                {
-                    Log.Logger.Warning("Invalid ELF magic number");
-                    return nint.Zero;
-                }
-
-                bool is64Bit = elfHeader[4] == 2;
-                if (!is64Bit)
-                {
-                    Log.Logger.Warning("32-bit ELF not supported");
-                    return nint.Zero;
-                }
-
-                ulong shoff = BitConverter.ToUInt64(elfHeader, 40);
-                ushort shentsize = BitConverter.ToUInt16(elfHeader, 58);
-                ushort shnum = BitConverter.ToUInt16(elfHeader, 60);
-                ushort shstrndx = BitConverter.ToUInt16(elfHeader, 62);
-
-                byte[] sectionHeaders = new byte[shentsize * shnum];
-                if (!ReadProcessMemory(processHandle, (ulong)moduleBase + shoff, sectionHeaders, sectionHeaders.Length, out _))
-                {
-                    Log.Logger.Warning("Failed to read section headers");
-                    return nint.Zero;
-                }
-
-                ulong dynsymOffset = 0, dynsymSize = 0;
-                ulong dynstrOffset = 0, dynstrSize = 0;
-
-                for (int i = 0; i < shnum; i++)
-                {
-                    int offset = i * shentsize;
-                    uint sh_type = BitConverter.ToUInt32(sectionHeaders, offset + 4);
-                    ulong sh_offset = BitConverter.ToUInt64(sectionHeaders, offset + 24);
-                    ulong sh_size = BitConverter.ToUInt64(sectionHeaders, offset + 32);
-
-                    if (sh_type == 11) // SHT_DYNSYM
-                    {
-                        dynsymOffset = sh_offset;
-                        dynsymSize = sh_size;
-                    }
-                    else if (sh_type == 3 && i != shstrndx && dynstrOffset == 0) // SHT_STRTAB (first non-shstrtab)
-                    {
-                        dynstrOffset = sh_offset;
-                        dynstrSize = sh_size;
-                    }
-                }
-
-                if (dynsymOffset == 0 || dynstrOffset == 0)
-                {
-                    Log.Logger.Warning("Could not find .dynsym or .dynstr sections");
-                    return nint.Zero;
-                }
-
-                byte[] dynstr = new byte[dynstrSize];
-                if (!ReadProcessMemory(processHandle, (ulong)moduleBase + dynstrOffset, dynstr, (int)dynstrSize, out _))
-                {
-                    Log.Logger.Warning("Failed to read .dynstr");
-                    return nint.Zero;
-                }
-
-                const int SYM_ENTRY_SIZE = 24; // sizeof(Elf64_Sym)
-                int numSymbols = (int)(dynsymSize / SYM_ENTRY_SIZE);
-
-                for (int i = 0; i < numSymbols; i++)
-                {
-                    byte[] symEntry = new byte[SYM_ENTRY_SIZE];
-                    if (!ReadProcessMemory(processHandle,
-                            (ulong)moduleBase + dynsymOffset + (ulong)(i * SYM_ENTRY_SIZE),
-                            symEntry, SYM_ENTRY_SIZE, out _))
-                        continue;
-
-                    uint st_name = BitConverter.ToUInt32(symEntry, 0);
-                    ulong st_value = BitConverter.ToUInt64(symEntry, 8);
-
-                    if (st_name >= dynstrSize) continue;
-
-                    string symbolName = GetNullTerminatedString(dynstr, (int)st_name);
-                    if (symbolName == exportName)
-                        return (nint)((ulong)moduleBase + st_value);
-                }
-
-                Log.Logger.Warning($"Export '{exportName}' not found in ELF symbol table");
-                return nint.Zero;
-            }
-            catch (Exception ex)
-            {
-                Log.Logger.Error($"Error parsing ELF: {ex.Message}");
-                return nint.Zero;
-            }
+            return nint.Zero;
         }
         #endregion
     }
