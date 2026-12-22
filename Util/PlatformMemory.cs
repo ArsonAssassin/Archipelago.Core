@@ -107,16 +107,10 @@ namespace Archipelago.Core.Util.PlatformMemory
         }
         public static int GetProcFromIdFromPartial(string procPartialName)
         {
-            Log.Debug("Find Process ID {ProcessName}", procPartialName);
-            Process[] allProcesses = Process.GetProcesses();
-
-            List<Process> foundProcesses = allProcesses
-                .Where(p => p.ProcessName.Contains(procPartialName, StringComparison.OrdinalIgnoreCase))
-                .ToList();
-
-            if (foundProcesses.Count >= 1)
+            List<int> pids = FindPidsByPartialName(procPartialName);
+            if (pids.Count >= 1)
             {
-                return foundProcesses[0].Id;
+                return pids[0];
             }
             else
             {
@@ -127,16 +121,10 @@ namespace Archipelago.Core.Util.PlatformMemory
         }
         public static List<int> GetProcFromIdsFromPartial(string procPartialName)
         {
-            Log.Debug("Find Process ID {ProcessName}", procPartialName);
-            Process[] allProcesses = Process.GetProcesses();
-
-            List<Process> foundProcesses = allProcesses
-                .Where(p => p.ProcessName.Contains(procPartialName, StringComparison.OrdinalIgnoreCase))
-                .ToList();
-
-            if (foundProcesses.Count >= 1)
+            List<int> pids = FindPidsByPartialName(procPartialName);
+            if (pids.Count >= 1)
             {
-                return foundProcesses.Select(x => x.Id).ToList();
+                return pids;
             }
             else
             {
@@ -144,6 +132,24 @@ namespace Archipelago.Core.Util.PlatformMemory
                 return [];
             }
 
+        }
+        private static List<int> FindPidsByPartialName(string procPartialName)
+        {
+            Log.Debug("Find Process ID {ProcessName}", procPartialName);
+            List<int> pids = Process.GetProcesses()
+                .Where(p => p.ProcessName.Contains(procPartialName, StringComparison.OrdinalIgnoreCase))
+                .Select(p => p.Id)
+                .ToList();
+
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+            {
+                // Drop AppImage runtime processes. The application itself is started through a symlink (AppRun)
+                // and named after it, so if nothing usable matched by name, match on the executable's file name.
+                pids = LinuxMemory.FilterCandidates(pids);
+                if (pids.Count < 1)
+                    pids = LinuxMemory.FilterCandidates(LinuxMemory.FindPidsByExeName(name => name.Contains(procPartialName, StringComparison.OrdinalIgnoreCase)));
+            }
+            return pids;
         }
         public static List<ProcessInfo> DiscoverProcesses(string searchName)
         {
